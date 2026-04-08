@@ -64,6 +64,11 @@ const CATEGORIES = [
   'куртки', 'футболки', 'костюми', 'сумки'
 ];
 
+const LOCATIONS = {
+  LOCAL: 'local',
+  CHINA: 'china'
+};
+
 // Кэш для сбора альбомов (media_group)
 const mediaGroupCache: Record<string, { 
   photos: string[], 
@@ -107,6 +112,7 @@ interface Product {
   description: string;
   price: number;
   category: string;
+  location: string; // 'local' or 'china'
   photoId?: string; // Основное фото
   photoIds?: string[]; // Все фото из альбома
   createdAt: any;
@@ -118,7 +124,11 @@ const isAdmin = (ctx: Context): boolean => {
 };
 
 const formatProductHTML = (p: Product) => {
+  const locEmoji = p.location === 'china' ? '🇨🇳' : '🛍';
+  const locText = p.location === 'china' ? 'ИЗ КИТАЯ' : 'В НАЛИЧИИ';
+  
   return `✨ <b>${p.name.toUpperCase()}</b> ✨\n\n` +
+         `${locEmoji} <b>ЛОКАЦИЯ:</b> ${locText}\n` +
          `💰 <b>ЦЕНА:</b> ${p.price} грн\n` +
          `📁 <b>КАТЕГОРИЯ:</b> #${p.category.replace(/\s+/g, '_')}\n\n` +
          `📝 <b>ОПИСАНИЕ:</b>\n${p.description}\n\n` +
@@ -307,8 +317,8 @@ bot.on('channel_post', async (ctx) => {
 // Главное меню
 const showMainMenu = (ctx: Context) => {
   const buttons = [
-    ['🛍 КАТАЛОГ', '🔍 ПОИСК'],
-    ['🤖 ИИ-ПОМОЩНИК']
+    ['🛍 В НАЛИЧИИ', '🇨🇳 КИТАЙ'],
+    ['🔍 ПОИСК', '🤖 ИИ-ПОМОЩНИК']
   ];
   
   if (isAdmin(ctx)) {
@@ -341,13 +351,27 @@ bot.start(async (ctx) => {
 });
 
 // Каталог
-bot.hears('🛍 КАТАЛОГ', async (ctx) => {
-  return ctx.reply('📂 <b>ВЫБЕРИТЕ КАТЕГОРИЮ ТОВАРОВ:</b>', 
+bot.hears('🛍 В НАЛИЧИИ', async (ctx) => {
+  return ctx.reply('📂 <b>ВЫБЕРИТЕ КАТЕГОРИЮ (В НАЛИЧИИ):</b>', 
     {
       parse_mode: 'HTML',
       ...Markup.inlineKeyboard(
         chunkArray(
-          CATEGORIES.map(cat => Markup.button.callback(`🔹 ${cat.toUpperCase()}`, `cat_${cat}`)),
+          CATEGORIES.map(cat => Markup.button.callback(`🔹 ${cat.toUpperCase()}`, `cat_${LOCATIONS.LOCAL}_${cat}`)),
+          2
+        )
+      )
+    }
+  );
+});
+
+bot.hears('🇨🇳 КИТАЙ', async (ctx) => {
+  return ctx.reply('📂 <b>ВЫБЕРИТЕ КАТЕГОРИЮ (ИЗ КИТАЯ):</b>', 
+    {
+      parse_mode: 'HTML',
+      ...Markup.inlineKeyboard(
+        chunkArray(
+          CATEGORIES.map(cat => Markup.button.callback(`🔹 ${cat.toUpperCase()}`, `cat_${LOCATIONS.CHINA}_${cat}`)),
           2
         )
       )
@@ -356,11 +380,13 @@ bot.hears('🛍 КАТАЛОГ', async (ctx) => {
 });
 
 // Обработка категорий
-bot.action(/^cat_(.+)$/, async (ctx) => {
+bot.action(/^cat_(local|china)_(.+)$/, async (ctx) => {
   try {
-    const category = ctx.match[1];
+    const location = ctx.match[1];
+    const category = ctx.match[2];
     const q = query(
       collection(db, 'products'),
+      where('location', '==', location),
       where('category', '==', category),
       orderBy('createdAt', 'desc')
     );
@@ -368,14 +394,15 @@ bot.action(/^cat_(.+)$/, async (ctx) => {
 
     if (productsSnap.empty) {
       await ctx.answerCbQuery();
-      return ctx.reply(`В категории "<b>${category}</b>" пока нет товаров.`, { parse_mode: 'HTML' });
+      const locText = location === 'china' ? 'из Китая' : 'в наличии';
+      return ctx.reply(`В категории "<b>${category}</b>" (${locText}) пока нет товаров.`, { parse_mode: 'HTML' });
     }
 
     await ctx.answerCbQuery();
     await clearUserMessages(ctx);
     const p = productsSnap.docs[0].data() as Product;
     await sendProduct(ctx, p, productsSnap.docs[0].id, false, {
-      type: 'cat',
+      type: `cat_${location}`,
       query: category,
       index: 0,
       total: productsSnap.docs.length
@@ -387,7 +414,7 @@ bot.action(/^cat_(.+)$/, async (ctx) => {
 });
 
 // Универсальный обработчик навигации
-bot.action(/^nav_(cat|search|manage|ai)_(.+)_(\d+)$/, async (ctx) => {
+bot.action(/^nav_(cat_local|cat_china|manage_local|manage_china|cat|search|manage|ai)_(.+)_(\d+)$/, async (ctx) => {
   try {
     const type = ctx.match[1];
     const queryStr = ctx.match[2];
@@ -418,12 +445,33 @@ bot.action(/^nav_(cat|search|manage|ai)_(.+)_(\d+)$/, async (ctx) => {
     }
 
     let q;
-    if (type === 'cat' || type === 'manage') {
+    if (type.startsWith('cat_') || type.startsWith('manage_') || type === 'cat' || type === 'manage') {
+      const isChina = type.includes('_china');
+      const location = isChina ? LOCATIONS.CHINA : LOCATIONS.LOCAL;
+      const isAdminMode = type.startsWith('manage');
+
       q = query(
         collection(db, 'products'),
+        where('location', '==', location),
         where('category', '==', queryStr),
         orderBy('createdAt', 'desc')
       );
+      
+      const productsSnap = await getDocs(q);
+      docs = productsSnap.docs;
+      total = docs.length;
+
+      if (docs.length === 0) return ctx.answerCbQuery('Товары не найдены');
+      
+      await ctx.answerCbQuery();
+      await clearUserMessages(ctx);
+      const p = docs[index].data() as Product;
+      return await sendProduct(ctx, p, docs[index].id, isAdminMode, {
+        type: type,
+        query: queryStr,
+        index: index,
+        total: total
+      });
     } else {
       // Для поиска (упрощенно, так как Firestore не поддерживает полнотекстовый поиск с orderBy легко)
       q = query(collection(db, 'products'), orderBy('createdAt', 'desc'));
@@ -658,12 +706,26 @@ bot.hears('📢 РАССЫЛКА', async (ctx) => {
 });
 bot.hears('📦 УПРАВЛЕНИЕ', async (ctx) => {
   if (!isAdmin(ctx)) return;
-  return ctx.reply('📦 <b>УПРАВЛЕНИЕ ТОВАРАМИ</b>\n\nВыберите категорию для редактирования или удаления:', 
+  return ctx.reply('📦 <b>УПРАВЛЕНИЕ ТОВАРАМИ</b>\n\nВыберите локацию для управления:', 
+    {
+      parse_mode: 'HTML',
+      ...Markup.inlineKeyboard([
+        [Markup.button.callback('🛍 В НАЛИЧИИ', 'manage_loc_local')],
+        [Markup.button.callback('🇨🇳 КИТАЙ', 'manage_loc_china')]
+      ])
+    }
+  );
+});
+
+bot.action(/^manage_loc_(local|china)$/, async (ctx) => {
+  const location = ctx.match[1];
+  const locText = location === 'china' ? 'ИЗ КИТАЯ' : 'В НАЛИЧИИ';
+  return ctx.editMessageText(`📦 <b>УПРАВЛЕНИЕ (${locText})</b>\n\nВыберите категорию:`, 
     {
       parse_mode: 'HTML',
       ...Markup.inlineKeyboard(
         chunkArray(
-          CATEGORIES.map(cat => Markup.button.callback(`⚙️ ${cat.toUpperCase()}`, `manage_cat_${cat}`)),
+          CATEGORIES.map(cat => Markup.button.callback(`⚙️ ${cat.toUpperCase()}`, `manage_cat_${location}_${cat}`)),
           2
         )
       )
@@ -672,12 +734,14 @@ bot.hears('📦 УПРАВЛЕНИЕ', async (ctx) => {
 });
 
 // Обработка категорий в режиме управления
-bot.action(/^manage_cat_(.+)$/, async (ctx) => {
+bot.action(/^manage_cat_(local|china)_(.+)$/, async (ctx) => {
   if (!isAdmin(ctx)) return ctx.answerCbQuery('Нет доступа');
   try {
-    const category = ctx.match[1];
+    const location = ctx.match[1];
+    const category = ctx.match[2];
     const q = query(
       collection(db, 'products'),
+      where('location', '==', location),
       where('category', '==', category),
       orderBy('createdAt', 'desc')
     );
@@ -685,14 +749,15 @@ bot.action(/^manage_cat_(.+)$/, async (ctx) => {
 
     if (productsSnap.empty) {
       await ctx.answerCbQuery();
-      return ctx.reply(`В категории "<b>${category}</b>" нет товаров для управления.`, { parse_mode: 'HTML' });
+      const locText = location === 'china' ? 'из Китая' : 'в наличии';
+      return ctx.reply(`В категории "<b>${category}</b>" (${locText}) нет товаров для управления.`, { parse_mode: 'HTML' });
     }
 
     await ctx.answerCbQuery();
     await clearUserMessages(ctx);
     const p = productsSnap.docs[0].data() as Product;
     await sendProduct(ctx, p, productsSnap.docs[0].id, true, {
-      type: 'manage',
+      type: `manage_${location}`,
       query: category,
       index: 0,
       total: productsSnap.docs.length
@@ -737,11 +802,11 @@ const processNextInQueue = async (ctx: Context) => {
     `📥 <b>ИМПОРТ ТОВАРА (${state.importQueue.length} в очереди)</b>\n\n` +
     `📦 <b>Название:</b> ${nextProduct.name}\n` +
     `💰 <b>Цена:</b> ${nextProduct.price} грн\n\n` +
-    `<i>Выберите категорию для этого товара:</i>${queueInfo}`,
+    `<i>Выберите локацию для этого товара:</i>${queueInfo}`,
     {
       parse_mode: 'HTML',
       ...Markup.keyboard([
-        ...chunkArray(CATEGORIES, 2),
+        ['🛍 В НАЛИЧИИ', '🇨🇳 КИТАЙ'],
         ['❌ ОТМЕНА']
       ]).resize()
     }
@@ -847,9 +912,34 @@ bot.on(message('text'), async (ctx) => {
     
     // Обработка шага подтверждения импорта
     if (state.step === 'CONFIRM_IMPORT') {
+      if (text === '🛍 В НАЛИЧИИ') {
+        state.data.location = LOCATIONS.LOCAL;
+        return ctx.reply('📂 <b>ВЫБЕРИТЕ КАТЕГОРИЮ:</b>', {
+          parse_mode: 'HTML',
+          ...Markup.keyboard([
+            ...chunkArray(CATEGORIES, 2),
+            ['❌ ОТМЕНА']
+          ]).resize()
+        });
+      }
+      
+      if (text === '🇨🇳 КИТАЙ') {
+        state.data.location = LOCATIONS.CHINA;
+        return ctx.reply('📂 <b>ВЫБЕРИТЕ КАТЕГОРИЮ:</b>', {
+          parse_mode: 'HTML',
+          ...Markup.keyboard([
+            ...chunkArray(CATEGORIES, 2),
+            ['❌ ОТМЕНА']
+          ]).resize()
+        });
+      }
+
       if (CATEGORIES.includes(text)) {
         state.data.category = text;
         
+        // Если локация не выбрана (старый код или ошибка), ставим по умолчанию LOCAL
+        if (!state.data.location) state.data.location = LOCATIONS.LOCAL;
+
         // Сохраняем текущий товар
         await saveProduct(state.data as Product);
         
@@ -868,6 +958,20 @@ bot.on(message('text'), async (ctx) => {
     switch (state.step) {
       case 'WAIT_NAME':
         state.data.name = text;
+        state.step = 'WAIT_LOCATION';
+        return ctx.reply('📍 <b>ВЫБЕРИТЕ ЛОКАЦИЮ ТОВАРА:</b>', {
+          parse_mode: 'HTML',
+          ...Markup.keyboard([
+            ['🛍 В НАЛИЧИИ', '🇨🇳 КИТАЙ'],
+            ['❌ ОТМЕНА']
+          ]).resize()
+        });
+
+      case 'WAIT_LOCATION':
+        if (text === '🛍 В НАЛИЧИИ') state.data.location = LOCATIONS.LOCAL;
+        else if (text === '🇨🇳 КИТАЙ') state.data.location = LOCATIONS.CHINA;
+        else return ctx.reply('⚠️ Пожалуйста, выберите локацию из меню!');
+        
         state.step = 'WAIT_CAT';
         return ctx.reply('📂 <b>ВЫБЕРИТЕ КАТЕГОРИЮ:</b>', {
           parse_mode: 'HTML',
@@ -1009,7 +1113,17 @@ bot.action(/^del_(.+)$/, async (ctx) => {
     const docRef = doc(db, 'products', id);
     await deleteDoc(docRef);
     await ctx.answerCbQuery('Удалено');
-    return ctx.editMessageCaption('🗑 <b>Товар удален из базы.</b>', { parse_mode: 'HTML' });
+    
+    const text = '🗑 <b>Товар удален из базы.</b>';
+    const message = ctx.callbackQuery.message as any;
+    
+    // Если это медиа-сообщение (фото), используем editMessageCaption
+    if (message && (message.photo || message.video || message.document)) {
+      return ctx.editMessageCaption(text, { parse_mode: 'HTML' });
+    } else {
+      // Иначе (текстовое сообщение), используем editMessageText
+      return ctx.editMessageText(text, { parse_mode: 'HTML' });
+    }
   } catch (e) {
     return ctx.answerCbQuery('Ошибка удаления');
   }
@@ -1054,7 +1168,7 @@ bot.action(/^buy_(.+)$/, async (ctx) => {
 
 async function startServer() {
   const app = express();
-  const PORT = process.env.PORT || 3000;
+  const PORT = Number(process.env.PORT) || 3000;
 
   // Health check for Cloud Run / Railway
   app.get('/api/health', (req, res) => {
