@@ -687,10 +687,36 @@ bot.hears('🛠 АДМИН-ПАНЕЛЬ', async (ctx) => {
       parse_mode: 'HTML',
       ...Markup.keyboard([
         ['➕ ДОБАВИТЬ ТОВАР', '📦 УПРАВЛЕНИЕ'],
-        ['📢 РАССЫЛКА', '🔙 В МЕНЮ']
+        ['📢 РАССЫЛКА', '🔧 ИСПРАВИТЬ БД'],
+        ['🔙 В МЕНЮ']
       ]).resize()
     }
   );
+});
+
+bot.hears('🔧 ИСПРАВИТЬ БД', async (ctx) => {
+  if (!isAdmin(ctx)) return;
+  await ctx.reply('⏳ <b>НАЧИНАЮ МИГРАЦИЮ ТОВАРОВ...</b>\n\nЯ проставлю локацию "В наличии" всем товарам, у которых она не указана.', { parse_mode: 'HTML' });
+  
+  try {
+    const productsSnap = await getDocs(collection(db, 'products'));
+    let updatedCount = 0;
+    
+    for (const productDoc of productsSnap.docs) {
+      const data = productDoc.data();
+      if (!data.location) {
+        await updateDoc(doc(db, 'products', productDoc.id), {
+          location: LOCATIONS.LOCAL
+        });
+        updatedCount++;
+      }
+    }
+    
+    return ctx.reply(`✅ <b>МИГРАЦИЯ ЗАВЕРШЕНА!</b>\n\nОбновлено товаров: ${updatedCount}`, { parse_mode: 'HTML' });
+  } catch (e) {
+    console.error('Ошибка миграции:', e);
+    return ctx.reply('❌ Ошибка при обновлении базы данных.');
+  }
 });
 
 bot.hears('📢 РАССЫЛКА', async (ctx) => {
