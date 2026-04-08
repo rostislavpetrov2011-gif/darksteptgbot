@@ -333,6 +333,310 @@ const showMainMenu = (ctx: Context) => {
   );
 };
 
+const finishProductProcess = async (ctx: Context) => {
+  const userId = ctx.from!.id;
+  const state = adminState[userId];
+  try {
+    console.log('Попытка сохранения товара:', state.data);
+    if (state.editId) {
+      const docRef = doc(db, 'products', state.editId);
+      await updateDoc(docRef, {
+        ...state.data,
+        updatedAt: serverTimestamp()
+      });
+      await ctx.reply('✅ <b>ТОВАР УСПЕШНО ОБНОВЛЕН!</b>', { parse_mode: 'HTML' });
+    } else {
+      await saveProduct(state.data as Product);
+      await ctx.reply('✅ <b>ТОВАР УСПЕШНО ДОБАВЛЕН В КАТАЛОГ!</b>', { parse_mode: 'HTML' });
+    }
+  } catch (e: any) {
+    console.error('КРИТИЧЕСКАЯ ОШИБКА СОХРАНЕНИЯ:', e);
+    await ctx.reply(`❌ <b>ОШИБКА ПРИ СОХРАНЕНИИ!</b>\n\nДетали: ${e.message || 'Неизвестная ошибка'}`, { parse_mode: 'HTML' });
+  }
+  delete adminState[userId];
+  return showMainMenu(ctx);
+};
+
+const saveProduct = async (data: Product) => {
+  try {
+    console.log('Сохранение товара в БД:', data.name, 'Локация:', data.location);
+    const docRef = await addDoc(collection(db, 'products'), {
+      ...data,
+      createdAt: serverTimestamp()
+    });
+    console.log('Товар сохранен с ID:', docRef.id);
+    return true;
+  } catch (e) {
+    console.error('Ошибка сохранения товара:', e);
+    return false;
+  }
+};
+
+const processNextInQueue = async (ctx: Context) => {
+  const userId = ctx.from!.id;
+  const state = adminState[userId];
+  
+  if (!state || !state.importQueue || state.importQueue.length === 0) {
+    delete adminState[userId];
+    await ctx.reply('✅ <b>ВСЕ ТОВАРЫ УСПЕШНО ИМПОРТИРОВАНЫ!</b>', { parse_mode: 'HTML' });
+    return showMainMenu(ctx);
+  }
+
+  const nextProduct = state.importQueue[0];
+  state.data = nextProduct;
+  state.step = 'CONFIRM_IMPORT';
+
+  const queueInfo = state.importQueue.length > 1 ? `\n\n<i>(Осталось в очереди: ${state.importQueue.length - 1})</i>` : '';
+
+  return ctx.reply(
+    `📥 <b>ИМПОРТ ТОВАРА (${state.importQueue.length} в очереди)</b>\n\n` +
+    `📦 <b>Название:</b> ${nextProduct.name}\n` +
+    `💰 <b>Цена:</b> ${nextProduct.price} грн\n\n` +
+    `<i>Выберите локацию для этого товара:</i>${queueInfo}`,
+    {
+      parse_mode: 'HTML',
+      ...Markup.keyboard([
+        ['🛍 В НАЛИЧИИ', '🇨🇳 КИТАЙ'],
+        ['❌ ОТМЕНА']
+      ]).resize()
+    }
+  );
+};
+
+// --- Админ-обработчики (в начале для приоритета) ---
+
+bot.on(message('photo'), async (ctx, next) => {
+  const userId = ctx.from!.id;
+  const msg = ctx.message as any;
+  const mediaGroupId = msg.media_group_id;
+
+  // Умный импорт через пересылку альбомов
+  if (isAdmin(ctx) && msg.forward_from_chat) {
+    if (mediaGroupId) {
+      if (!mediaGroupCache[mediaGroupId]) {
+        mediaGroupCache[mediaGroupId] = { photos: [], text: '', timer: null };
+      }
+      const photoId = msg.photo.pop().file_id;
+      mediaGroupCache[mediaGroupId].photos.push(photoId);
+      if (msg.caption) mediaGroupCache[mediaGroupId].text = msg.caption;
+
+      if (mediaGroupCache[mediaGroupId].timer) clearTimeout(mediaGroupCache[mediaGroupId].timer);
+      
+      mediaGroupCache[mediaGroupId].timer = setTimeout(async () => {
+        const data = mediaGroupCache[mediaGroupId];
+        const parsed = parseProductText(data.text || '');
+        
+        if (!adminState[userId]) adminState[userId] = { step: 'IDLE', data: {}, importQueue: [] };
+        if (!adminState[userId].importQueue) adminState[userId].importQueue = [];
+        
+        adminState[userId].importQueue!.push({
+          ...parsed,
+          photoId: data.photos[0] || null,
+          photoIds: data.photos
+        });
+
+        if (adminState[userId].step !== 'CONFIRM_IMPORT') {
+          await processNextInQueue(ctx);
+        }
+        delete mediaGroupCache[mediaGroupId];
+      }, 2000);
+      return;
+    } else {
+      // Одиночное фото
+      const parsed = parseProductText(msg.caption || '');
+      const photoId = msg.photo.pop().file_id;
+      
+      if (!adminState[userId]) adminState[userId] = { step: 'IDLE', data: {}, importQueue: [] };
+      if (!adminState[userId].importQueue) adminState[userId].importQueue = [];
+      
+      adminState[userId].importQueue!.push({
+        ...parsed,
+        photoId: photoId,
+        photoIds: [photoId]
+      });
+
+      if (adminState[userId].step !== 'CONFIRM_IMPORT') {
+        return processNextInQueue(ctx);
+      }
+      return;
+    }
+  }
+
+  // Обычная загрузка фото при добавлении товара вручную
+  if (adminState[userId] && adminState[userId].step === 'WAIT_PHOTO') {
+    const photoId = msg.photo.pop().file_id;
+    if (!adminState[userId].data.photoIds) adminState[userId].data.photoIds = [];
+    adminState[userId].data.photoIds.push(photoId);
+    if (!adminState[userId].data.photoId) adminState[userId].data.photoId = photoId;
+    
+    return ctx.reply('✅ Фото добавлено! Можете отправить еще или нажмите /skip для завершения.', {
+      ...Markup.keyboard([['/skip', '❌ ОТМЕНА']]).resize()
+    });
+  }
+
+  return next();
+});
+
+bot.on(message('text'), async (ctx, next) => {
+  const text = ctx.message.text;
+  const userId = ctx.from!.id;
+  const msg = ctx.message as any;
+
+  // Умный импорт текста без фото
+  if (isAdmin(ctx) && msg.forward_from_chat && (!adminState[userId] || !adminState[userId].step.startsWith('WAIT_'))) {
+    const parsed = parseProductText(text);
+    
+    if (!adminState[userId]) adminState[userId] = { step: 'IDLE', data: {}, importQueue: [] };
+    if (!adminState[userId].importQueue) adminState[userId].importQueue = [];
+    
+    adminState[userId].importQueue!.push(parsed);
+    
+    if (adminState[userId].step !== 'CONFIRM_IMPORT') {
+      return processNextInQueue(ctx);
+    }
+    return;
+  }
+
+  if (text === '❌ ОТМЕНА') {
+    delete adminState[userId];
+    return showMainMenu(ctx);
+  }
+
+  // Если админ в процессе добавления/редактирования
+  if (adminState[userId]) {
+    const state = adminState[userId];
+    
+    // Обработка шага подтверждения импорта
+    if (state.step === 'CONFIRM_IMPORT') {
+      if (text === '🛍 В НАЛИЧИИ') {
+        state.data.location = LOCATIONS.LOCAL;
+        return ctx.reply('📂 <b>ВЫБЕРИТЕ КАТЕГОРИЮ:</b>', {
+          parse_mode: 'HTML',
+          ...Markup.keyboard([
+            ...chunkArray(CATEGORIES, 2),
+            ['❌ ОТМЕНА']
+          ]).resize()
+        });
+      }
+      
+      if (text === '🇨🇳 КИТАЙ') {
+        state.data.location = LOCATIONS.CHINA;
+        return ctx.reply('📂 <b>ВЫБЕРИТЕ КАТЕГОРИЮ:</b>', {
+          parse_mode: 'HTML',
+          ...Markup.keyboard([
+            ...chunkArray(CATEGORIES, 2),
+            ['❌ ОТМЕНА']
+          ]).resize()
+        });
+      }
+
+      if (CATEGORIES.includes(text)) {
+        state.data.category = text;
+        
+        // Если локация не выбрана (старый код или ошибка), ставим по умолчанию LOCAL
+        if (!state.data.location) state.data.location = LOCATIONS.LOCAL;
+
+        // Сохраняем текущий товар
+        await saveProduct(state.data as Product);
+        
+        // Удаляем его из очереди
+        if (state.importQueue) {
+          state.importQueue.shift();
+          return processNextInQueue(ctx);
+        } else {
+          delete adminState[userId];
+          await ctx.reply('✅ <b>ТОВАР УСПЕШНО ДОБАВЛЕН!</b>', { parse_mode: 'HTML' });
+          return showMainMenu(ctx);
+        }
+      }
+    }
+    
+    switch (state.step) {
+      case 'WAIT_NAME':
+        state.data.name = text;
+        state.step = 'WAIT_LOCATION';
+        return ctx.reply('📍 <b>ВЫБЕРИТЕ ЛОКАЦИЮ ТОВАРА:</b>', {
+          parse_mode: 'HTML',
+          ...Markup.keyboard([
+            ['🛍 В НАЛИЧИИ', '🇨🇳 КИТАЙ'],
+            ['❌ ОТМЕНА']
+          ]).resize()
+        });
+
+      case 'WAIT_LOCATION':
+        if (text === '🛍 В НАЛИЧИИ') state.data.location = LOCATIONS.LOCAL;
+        else if (text === '🇨🇳 КИТАЙ') state.data.location = LOCATIONS.CHINA;
+        else return ctx.reply('⚠️ Пожалуйста, выберите локацию из меню!');
+        
+        state.step = 'WAIT_PRICE';
+        return ctx.reply('💰 <b>ВВЕДИТЕ ЦЕНУ (только цифры):</b>', {
+          parse_mode: 'HTML',
+          ...Markup.keyboard([['❌ ОТМЕНА']]).resize()
+        });
+
+      case 'WAIT_PRICE':
+        const price = parseFloat(text.replace(/\D/g, ''));
+        if (isNaN(price)) return ctx.reply('⚠️ Введите корректное число!');
+        state.data.price = price;
+        state.step = 'WAIT_CATEGORY';
+        return ctx.reply('📂 <b>ВЫБЕРИТЕ КАТЕГОРИЮ:</b>', {
+          parse_mode: 'HTML',
+          ...Markup.keyboard([
+            ...chunkArray(CATEGORIES, 2),
+            ['❌ ОТМЕНА']
+          ]).resize()
+        });
+
+      case 'WAIT_CATEGORY':
+        if (!CATEGORIES.includes(text)) return ctx.reply('⚠️ Выберите категорию из списка!');
+        state.data.category = text;
+        state.step = 'WAIT_DESC';
+        return ctx.reply('📝 <b>ВВЕДИТЕ ОПИСАНИЕ ТОВАРА:</b>', {
+          parse_mode: 'HTML',
+          ...Markup.keyboard([['❌ ОТМЕНА']]).resize()
+        });
+
+      case 'WAIT_DESC':
+        state.data.description = text;
+        state.step = 'WAIT_PHOTO';
+        return ctx.reply('📸 <b>ОТПРАВЬТЕ ФОТО ТОВАРА:</b>\n\nВы можете отправить одно фото или несколько (альбомом). Когда закончите, нажмите /skip', {
+          parse_mode: 'HTML',
+          ...Markup.keyboard([['/skip', '❌ ОТМЕНА']]).resize()
+        });
+
+      case 'WAIT_BROADCAST':
+        state.data.description = text;
+        state.step = 'CONFIRM_BROADCAST';
+        return ctx.reply(`📢 <b>ПОДТВЕРДИТЕ РАССЫЛКУ:</b>\n\n${text}`, {
+          parse_mode: 'HTML',
+          ...Markup.keyboard([['✅ ОТПРАВИТЬ', '❌ ОТМЕНА']]).resize()
+        });
+
+      case 'CONFIRM_BROADCAST':
+        if (text === '✅ ОТПРАВИТЬ') {
+          const messageText = state.data.description;
+          const usersSnap = await getDocs(collection(db, 'users'));
+          let count = 0;
+          for (const userDoc of usersSnap.docs) {
+            try {
+              await ctx.telegram.sendMessage(userDoc.id, messageText!, { parse_mode: 'HTML' });
+              count++;
+            } catch (e) {
+              console.error(`Ошибка рассылки пользователю ${userDoc.id}:`, e);
+            }
+          }
+          await ctx.reply(`✅ Рассылка завершена! Отправлено ${count} пользователям.`);
+          delete adminState[userId];
+          return showMainMenu(ctx);
+        }
+        break;
+    }
+    return; // Если мы в процессе админки, не пускаем дальше
+  }
+
+  return next();
+});
+
 bot.start(async (ctx) => {
   const userId = ctx.from?.id;
   if (userId) {
@@ -351,7 +655,10 @@ bot.start(async (ctx) => {
 });
 
 // Каталог
-bot.hears('🛍 В НАЛИЧИИ', async (ctx) => {
+bot.hears('🛍 В НАЛИЧИИ', async (ctx, next) => {
+  const userId = ctx.from?.id;
+  if (userId && adminState[userId]) return next(); // Пропускаем к обработчику состояний
+  
   return ctx.reply('📂 <b>ВЫБЕРИТЕ КАТЕГОРИЮ (В НАЛИЧИИ):</b>', 
     {
       parse_mode: 'HTML',
@@ -365,7 +672,10 @@ bot.hears('🛍 В НАЛИЧИИ', async (ctx) => {
   );
 });
 
-bot.hears('🇨🇳 КИТАЙ', async (ctx) => {
+bot.hears('🇨🇳 КИТАЙ', async (ctx, next) => {
+  const userId = ctx.from?.id;
+  if (userId && adminState[userId]) return next(); // Пропускаем к обработчику состояний
+
   return ctx.reply('📂 <b>ВЫБЕРИТЕ КАТЕГОРИЮ (ИЗ КИТАЯ):</b>', 
     {
       parse_mode: 'HTML',
@@ -381,6 +691,9 @@ bot.hears('🇨🇳 КИТАЙ', async (ctx) => {
 
 // Обработка категорий
 bot.action(/^cat_(local|china)_(.+)$/, async (ctx) => {
+  const userId = ctx.from?.id;
+  if (userId && adminState[userId]) return ctx.answerCbQuery('⚠️ Сначала завершите добавление товара!');
+  
   try {
     const location = ctx.match[1];
     const category = ctx.match[2];
@@ -508,7 +821,9 @@ bot.action('noop', (ctx) => ctx.answerCbQuery());
 
 // --- ИИ-Помощник ---
 
-bot.hears('🤖 ИИ-ПОМОЩНИК', (ctx) => {
+bot.hears('🤖 ИИ-ПОМОЩНИК', (ctx, next) => {
+  const userId = ctx.from?.id;
+  if (userId && adminState[userId]) return next();
   ctx.reply(
     '👋 <b>Я твой персональный ИИ-стилист DARKSTEP!</b>\n\n' +
     'Напиши мне, что ты ищешь или какой образ хочешь подобрать. Например:\n' +
@@ -674,13 +989,17 @@ bot.command('set_ai_key', async (ctx) => {
 });
 
 // Поиск
-bot.hears('🔍 ПОИСК', (ctx) => {
+bot.hears('🔍 ПОИСК', (ctx, next) => {
+  const userId = ctx.from?.id;
+  if (userId && adminState[userId]) return next();
   ctx.reply('🔍 <b>ВВЕДИТЕ НАЗВАНИЕ ТОВАРА ДЛЯ ПОИСКА:</b>', { parse_mode: 'HTML' });
 });
 
 // --- Админ-панель ---
 
-bot.hears('🛠 АДМИН-ПАНЕЛЬ', async (ctx) => {
+bot.hears('🛠 АДМИН-ПАНЕЛЬ', async (ctx, next) => {
+  const userId = ctx.from?.id;
+  if (userId && adminState[userId]) return next();
   if (!isAdmin(ctx)) return;
   return ctx.reply('🛠 <b>ПАНЕЛЬ АДМИНИСТРАТОРА</b>\n\nВыберите действие:', 
     {
@@ -807,329 +1126,12 @@ bot.hears('➕ ДОБАВИТЬ ТОВАР', async (ctx) => {
   );
 });
 
-// Функция для запуска/продолжения очереди импорта
-const processNextInQueue = async (ctx: Context) => {
-  const userId = ctx.from!.id;
-  const state = adminState[userId];
-  
-  if (!state || !state.importQueue || state.importQueue.length === 0) {
-    delete adminState[userId];
-    await ctx.reply('✅ <b>ВСЕ ТОВАРЫ УСПЕШНО ИМПОРТИРОВАНЫ!</b>', { parse_mode: 'HTML' });
-    return showMainMenu(ctx);
-  }
-
-  const nextProduct = state.importQueue[0];
-  state.data = nextProduct;
-  state.step = 'CONFIRM_IMPORT';
-
-  const queueInfo = state.importQueue.length > 1 ? `\n\n<i>(Осталось в очереди: ${state.importQueue.length - 1})</i>` : '';
-
-  return ctx.reply(
-    `📥 <b>ИМПОРТ ТОВАРА (${state.importQueue.length} в очереди)</b>\n\n` +
-    `📦 <b>Название:</b> ${nextProduct.name}\n` +
-    `💰 <b>Цена:</b> ${nextProduct.price} грн\n\n` +
-    `<i>Выберите локацию для этого товара:</i>${queueInfo}`,
-    {
-      parse_mode: 'HTML',
-      ...Markup.keyboard([
-        ['🛍 В НАЛИЧИИ', '🇨🇳 КИТАЙ'],
-        ['❌ ОТМЕНА']
-      ]).resize()
-    }
-  );
-};
-
-// Обработка фото для админки
-bot.on(message('photo'), async (ctx) => {
-  const userId = ctx.from!.id;
-  const msg = ctx.message as any;
-  const mediaGroupId = msg.media_group_id;
-
-  // Умный импорт через пересылку альбомов
-  if (isAdmin(ctx) && msg.forward_from_chat) {
-    if (mediaGroupId) {
-      if (!mediaGroupCache[mediaGroupId]) {
-        mediaGroupCache[mediaGroupId] = { photos: [], text: '', timer: null };
-      }
-      const photoId = msg.photo.pop().file_id;
-      mediaGroupCache[mediaGroupId].photos.push(photoId);
-      if (msg.caption) mediaGroupCache[mediaGroupId].text = msg.caption;
-
-      if (mediaGroupCache[mediaGroupId].timer) clearTimeout(mediaGroupCache[mediaGroupId].timer);
-      
-      mediaGroupCache[mediaGroupId].timer = setTimeout(async () => {
-        const data = mediaGroupCache[mediaGroupId];
-        const parsed = parseProductText(data.text || '');
-        const newProduct = { ...parsed, photoId: data.photos[0], photoIds: data.photos };
-        
-        if (!adminState[userId]) adminState[userId] = { step: 'IDLE', data: {}, importQueue: [] };
-        if (!adminState[userId].importQueue) adminState[userId].importQueue = [];
-        
-        adminState[userId].importQueue!.push(newProduct);
-        delete mediaGroupCache[mediaGroupId];
-
-        // Если бот еще не в процессе импорта, запускаем его
-        if (adminState[userId].step !== 'CONFIRM_IMPORT') {
-          return processNextInQueue(ctx);
-        }
-      }, 1500);
-      return;
-    }
-
-    // Одиночное фото с текстом
-    if (msg.caption) {
-      const parsed = parseProductText(msg.caption);
-      const photoId = msg.photo.pop().file_id;
-      const newProduct = { ...parsed, photoId, photoIds: [photoId] };
-      
-      if (!adminState[userId]) adminState[userId] = { step: 'IDLE', data: {}, importQueue: [] };
-      if (!adminState[userId].importQueue) adminState[userId].importQueue = [];
-      
-      adminState[userId].importQueue!.push(newProduct);
-      
-      if (adminState[userId].step !== 'CONFIRM_IMPORT') {
-        return processNextInQueue(ctx);
-      }
-      return;
-    }
-  }
-
-  console.log('Получено фото от пользователя:', userId, 'Текущий шаг:', adminState[userId]?.step);
-  
-  if (adminState[userId] && adminState[userId].step === 'WAIT_PHOTO') {
-    const photo = ctx.message.photo.pop();
-    if (photo) {
-      adminState[userId].data.photoId = photo.file_id;
-      adminState[userId].data.photoIds = [photo.file_id];
-      return finishProductProcess(ctx);
-    }
-  }
-});
-
-// Обработка текстовых сообщений (Поиск + Админка)
-bot.on(message('text'), async (ctx) => {
-  const text = ctx.message.text;
-  const userId = ctx.from!.id;
-  const msg = ctx.message as any;
-
-  // Умный импорт текста без фото
-  if (isAdmin(ctx) && msg.forward_from_chat && (!adminState[userId] || !adminState[userId].step.startsWith('WAIT_'))) {
-    const parsed = parseProductText(text);
-    
-    if (!adminState[userId]) adminState[userId] = { step: 'IDLE', data: {}, importQueue: [] };
-    if (!adminState[userId].importQueue) adminState[userId].importQueue = [];
-    
-    adminState[userId].importQueue!.push(parsed);
-    
-    if (adminState[userId].step !== 'CONFIRM_IMPORT') {
-      return processNextInQueue(ctx);
-    }
-    return;
-  }
-
-  if (text === '❌ ОТМЕНА') {
-    delete adminState[userId];
-    return showMainMenu(ctx);
-  }
-
-  // Если админ в процессе добавления/редактирования
-  if (adminState[userId]) {
-    const state = adminState[userId];
-    
-    // Обработка шага подтверждения импорта
-    if (state.step === 'CONFIRM_IMPORT') {
-      if (text === '🛍 В НАЛИЧИИ') {
-        state.data.location = LOCATIONS.LOCAL;
-        return ctx.reply('📂 <b>ВЫБЕРИТЕ КАТЕГОРИЮ:</b>', {
-          parse_mode: 'HTML',
-          ...Markup.keyboard([
-            ...chunkArray(CATEGORIES, 2),
-            ['❌ ОТМЕНА']
-          ]).resize()
-        });
-      }
-      
-      if (text === '🇨🇳 КИТАЙ') {
-        state.data.location = LOCATIONS.CHINA;
-        return ctx.reply('📂 <b>ВЫБЕРИТЕ КАТЕГОРИЮ:</b>', {
-          parse_mode: 'HTML',
-          ...Markup.keyboard([
-            ...chunkArray(CATEGORIES, 2),
-            ['❌ ОТМЕНА']
-          ]).resize()
-        });
-      }
-
-      if (CATEGORIES.includes(text)) {
-        state.data.category = text;
-        
-        // Если локация не выбрана (старый код или ошибка), ставим по умолчанию LOCAL
-        if (!state.data.location) state.data.location = LOCATIONS.LOCAL;
-
-        // Сохраняем текущий товар
-        await saveProduct(state.data as Product);
-        
-        // Удаляем его из очереди
-        if (state.importQueue) {
-          state.importQueue.shift();
-          return processNextInQueue(ctx);
-        } else {
-          delete adminState[userId];
-          await ctx.reply('✅ <b>ТОВАР УСПЕШНО ДОБАВЛЕН!</b>', { parse_mode: 'HTML' });
-          return showMainMenu(ctx);
-        }
-      }
-    }
-    
-    switch (state.step) {
-      case 'WAIT_NAME':
-        state.data.name = text;
-        state.step = 'WAIT_LOCATION';
-        return ctx.reply('📍 <b>ВЫБЕРИТЕ ЛОКАЦИЮ ТОВАРА:</b>', {
-          parse_mode: 'HTML',
-          ...Markup.keyboard([
-            ['🛍 В НАЛИЧИИ', '🇨🇳 КИТАЙ'],
-            ['❌ ОТМЕНА']
-          ]).resize()
-        });
-
-      case 'WAIT_LOCATION':
-        if (text === '🛍 В НАЛИЧИИ') state.data.location = LOCATIONS.LOCAL;
-        else if (text === '🇨🇳 КИТАЙ') state.data.location = LOCATIONS.CHINA;
-        else return ctx.reply('⚠️ Пожалуйста, выберите локацию из меню!');
-        
-        state.step = 'WAIT_CAT';
-        return ctx.reply('📂 <b>ВЫБЕРИТЕ КАТЕГОРИЮ:</b>', {
-          parse_mode: 'HTML',
-          ...Markup.keyboard([
-            ...chunkArray(CATEGORIES, 2),
-            ['❌ ОТМЕНА']
-          ]).resize()
-        });
-      
-      case 'WAIT_CAT':
-        state.data.category = text;
-        state.step = 'WAIT_PRICE';
-        return ctx.reply('💰 <b>ВВЕДИТЕ ЦЕНУ (ТОЛЬКО ЦИФРЫ):</b>', { parse_mode: 'HTML' });
-      
-      case 'WAIT_PRICE':
-        const price = parseFloat(text);
-        if (isNaN(price)) return ctx.reply('⚠️ <b>ПОЖАЛУЙСТА, ВВЕДИТЕ ЧИСЛО!</b>', { parse_mode: 'HTML' });
-        state.data.price = price;
-        state.step = 'WAIT_DESC';
-        return ctx.reply('📝 <b>ВВЕДИТЕ ОПИСАНИЕ ТОВАРА:</b>', { parse_mode: 'HTML' });
-      
-      case 'WAIT_DESC':
-        state.data.description = text;
-        state.step = 'WAIT_PHOTO';
-        return ctx.reply('📸 <b>ОТПРАВЬТЕ ФОТО ТОВАРА</b> (или нажми /skip if фото нет):', { parse_mode: 'HTML' });
-      
-      case 'WAIT_BROADCAST':
-        const broadcastText = text;
-        delete adminState[userId];
-        await ctx.reply('⏳ <b>НАЧИНАЮ РАССЫЛКУ...</b>', { parse_mode: 'HTML' });
-        
-        try {
-          const usersSnap = await getDocs(collection(db, 'users'));
-          let successCount = 0;
-          let failCount = 0;
-          
-          for (const userDoc of usersSnap.docs) {
-            const targetId = userDoc.data().id;
-            try {
-              await ctx.telegram.sendMessage(targetId, broadcastText, { parse_mode: 'HTML' });
-              successCount++;
-            } catch (err) {
-              failCount++;
-            }
-          }
-          
-          await ctx.reply(`✅ <b>РАССЫЛКА ЗАВЕРШЕНА!</b>\n\nУспешно: ${successCount}\nОшибок: ${failCount}`, { parse_mode: 'HTML' });
-          return showMainMenu(ctx);
-        } catch (e) {
-          console.error('Ошибка рассылки:', e);
-          return ctx.reply('❌ Произошла ошибка при выполнении рассылки.');
-        }
-    }
-  }
-
-  // Обычный поиск
-  const menuButtons = ['🛍 КАТАЛОГ', '🔍 ПОИСК', '🤖 ИИ-ПОМОЩНИК', '🛠 АДМИН-ПАНЕЛЬ', '➕ ДОБАВИТЬ ТОВАР', '📦 УПРАВЛЕНИЕ', '🔙 В МЕНЮ', '❌ ОТМЕНА'];
-  if (menuButtons.includes(text) || text.startsWith('/')) return;
-
-  // Если это не команда и не кнопка меню, отправляем ИИ-стилисту
-  if (!adminState[userId]) {
-    return handleAIStylist(ctx, text);
-  }
-
-  try {
-    const productsSnap = await getDocs(query(collection(db, 'products'), orderBy('createdAt', 'desc')));
-    const results = productsSnap.docs
-      .map(d => ({ id: d.id, ...d.data() } as Product & { id: string }))
-      .filter(p => p.name.toLowerCase().includes(text.toLowerCase()));
-
-    if (results.length === 0) {
-      return ctx.reply('🔍 <b>НИЧЕГО НЕ НАЙДЕНО!</b>', { parse_mode: 'HTML' });
-    }
-
-    await ctx.reply(`✅ <b>НАЙДЕНО ТОВАРОВ: ${results.length}</b>`, { parse_mode: 'HTML' });
-    await clearUserMessages(ctx);
-    const p = results[0];
-    await sendProduct(ctx, p, p.id, false, {
-      type: 'search',
-      query: text,
-      index: 0,
-      total: results.length
-    });
-  } catch (error) {
-    console.error('Ошибка поиска:', error);
-    ctx.reply('Ошибка при поиске.');
-  }
-});
-
 bot.command('skip', async (ctx) => {
   const userId = ctx.from!.id;
   if (adminState[userId] && adminState[userId].step === 'WAIT_PHOTO') {
     return finishProductProcess(ctx);
   }
 });
-
-const saveProduct = async (data: Product) => {
-  try {
-    await addDoc(collection(db, 'products'), {
-      ...data,
-      createdAt: serverTimestamp()
-    });
-    return true;
-  } catch (e) {
-    console.error('Ошибка сохранения товара:', e);
-    return false;
-  }
-};
-
-const finishProductProcess = async (ctx: Context) => {
-  const userId = ctx.from!.id;
-  const state = adminState[userId];
-  try {
-    console.log('Попытка сохранения товара:', state.data);
-    if (state.editId) {
-      const docRef = doc(db, 'products', state.editId);
-      await updateDoc(docRef, {
-        ...state.data,
-        updatedAt: serverTimestamp()
-      });
-      await ctx.reply('✅ <b>ТОВАР УСПЕШНО ОБНОВЛЕН!</b>', { parse_mode: 'HTML' });
-    } else {
-      await saveProduct(state.data as Product);
-      await ctx.reply('✅ <b>ТОВАР УСПЕШНО ДОБАВЛЕН В КАТАЛОГ!</b>', { parse_mode: 'HTML' });
-    }
-  } catch (e: any) {
-    console.error('КРИТИЧЕСКАЯ ОШИБКА СОХРАНЕНИЯ:', e);
-    await ctx.reply(`❌ <b>ОШИБКА ПРИ СОХРАНЕНИИ!</b>\n\nДетали: ${e.message || 'Неизвестная ошибка'}`, { parse_mode: 'HTML' });
-  }
-  delete adminState[userId];
-  return showMainMenu(ctx);
-};
 
 // Удаление и Редактирование через Inline кнопки
 bot.action(/^del_(.+)$/, async (ctx) => {
